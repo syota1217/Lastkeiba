@@ -1138,7 +1138,7 @@
       <div class="section-title-line"></div>
     </div>
     <div class="info-text">
-      競馬場別、芝・ダート別、距離区分別の3つの観点で騎手の成績を記録できます ♪
+      競馬場別、芝・ダート別、距離区分別の勝率・複勝率を入力してください。種牡馬DBと同じ方式で簡単に登録できます ♪
     </div>
     <div class="actions">
       <button class="btn btn-mint" id="newJockeyBtn">+ 新規騎手を登録</button>
@@ -1266,7 +1266,7 @@ const DEFAULT_BANDS = [
 ];
 
 const HORSE_DB_KEY = 'umami_horse_db_v3';
-const JOCKEY_DB_KEY = 'umami_jockey_db_v5';
+const JOCKEY_DB_KEY = 'umami_jockey_db_v6';
 const SIRE_DB_KEY = 'umami_sire_db_v3';
 const RACE_DB_KEY = 'umami_race_db';
 
@@ -1300,20 +1300,20 @@ function emptyHorse(name = '') {
 function defaultJockeyBands() {
   return DEFAULT_BANDS.map(b => ({
     key: b.key, label: b.label, min: b.min, max: b.max,
-    rides: 0, wins: 0, second: 0, third: 0
+    winRate: 0, showRate: 0
   }));
 }
 
 // 騎手の総合 芝・ダート別成績
 function defaultJockeySurfaceStats() {
   const stats = {};
-  SURFACES.forEach(s => stats[s] = { rides: 0, wins: 0, second: 0, third: 0 });
+  SURFACES.forEach(s => stats[s] = { winRate: 0, showRate: 0 });
   return stats;
 }
 
 function emptyJockey(name = '') {
   const courseStats = {};
-  COURSES.forEach(c => courseStats[c] = { rides: 0, wins: 0, second: 0, third: 0 });
+  COURSES.forEach(c => courseStats[c] = { winRate: 0, showRate: 0 });
   return {
     name, affiliation: '',
     overall: 50,
@@ -1368,34 +1368,26 @@ function loadDBs() {
   try { raceDB = JSON.parse(localStorage.getItem(RACE_DB_KEY) || '[]'); } catch(e) { raceDB = []; }
   if (!Array.isArray(raceDB)) raceDB = [];
 
-  // 騎手DB マイグレーション
+  // 騎手DB マイグレーション(v6: 勝率/複勝率方式)
   Object.values(jockeyDB).forEach(j => {
-    // bandsが旧フォーマット(オブジェクト)の場合は配列に変換、なければデフォルト
-    if (!j.bands) {
-      j.bands = defaultJockeyBands();
-    } else if (!Array.isArray(j.bands)) {
-      // 旧: { '芝': [...], 'ダ': [...] } → 配列(合算)
-      const merged = defaultJockeyBands();
-      SURFACES.forEach(surf => {
-        if (Array.isArray(j.bands[surf])) {
-          j.bands[surf].forEach(oldBand => {
-            const target = merged.find(m => m.key === oldBand.key);
-            if (target) {
-              target.rides += oldBand.rides || 0;
-              target.wins += oldBand.wins || 0;
-              target.second += oldBand.second || 0;
-              target.third += oldBand.third || 0;
-            }
-          });
-        }
-      });
-      j.bands = merged;
-    }
+    if (!Array.isArray(j.bands)) j.bands = defaultJockeyBands();
+    // 各bandに winRate/showRate がない場合は追加
+    j.bands.forEach(b => {
+      if (b.winRate == null) b.winRate = 0;
+      if (b.showRate == null) b.showRate = 0;
+    });
     if (!j.surfaceStats) j.surfaceStats = defaultJockeySurfaceStats();
-    if (!j.courseStats) {
-      j.courseStats = {};
-      COURSES.forEach(c => j.courseStats[c] = { rides: 0, wins: 0, second: 0, third: 0 });
-    }
+    SURFACES.forEach(s => {
+      if (!j.surfaceStats[s]) j.surfaceStats[s] = { winRate: 0, showRate: 0 };
+      if (j.surfaceStats[s].winRate == null) j.surfaceStats[s].winRate = 0;
+      if (j.surfaceStats[s].showRate == null) j.surfaceStats[s].showRate = 0;
+    });
+    if (!j.courseStats) j.courseStats = {};
+    COURSES.forEach(c => {
+      if (!j.courseStats[c]) j.courseStats[c] = { winRate: 0, showRate: 0 };
+      if (j.courseStats[c].winRate == null) j.courseStats[c].winRate = 0;
+      if (j.courseStats[c].showRate == null) j.courseStats[c].showRate = 0;
+    });
   });
 
   // 種牡馬DB マイグレーション
@@ -1459,20 +1451,7 @@ function findBandKeyForDistance(distance) {
   return found ? found.key : null;
 }
 
-// 騎手の着度数→スコア
-function jockeyRecordToScore(rec) {
-  const rides = rec.rides || 0;
-  if (rides === 0) return null;
-  const winRate = (rec.wins||0) / rides;
-  const placeRate = ((rec.wins||0) + (rec.second||0)) / rides;
-  const showRate = ((rec.wins||0) + (rec.second||0) + (rec.third||0)) / rides;
-  const base = winRate * 250 + placeRate * 100 + showRate * 60;
-  const scaled = Math.min(100, base);
-  const confidence = Math.min(1, rides / 20);
-  return scaled * confidence + 50 * (1 - confidence);
-}
-
-// 勝率・複勝率→スコア
+// 勝率・複勝率→スコア(騎手・種牡馬共通)
 function rateToScore(winRate, showRate) {
   if (winRate == null && showRate == null) return null;
   const wr = winRate != null ? winRate : 0;
@@ -1512,8 +1491,9 @@ function calcJockeyScore(jockeyName, ctx) {
   const j = jockeyDB[jockeyName];
   if (!j) return { score: 50, courseScore: null, distScore: null, surfaceScore: null };
 
+  // 競馬場
   const courseScore = (ctx.course && j.courseStats && j.courseStats[ctx.course])
-    ? jockeyRecordToScore(j.courseStats[ctx.course])
+    ? rateToScore(j.courseStats[ctx.course].winRate, j.courseStats[ctx.course].showRate)
     : null;
 
   // 距離区分(芝ダ合算)
@@ -1522,14 +1502,14 @@ function calcJockeyScore(jockeyName, ctx) {
     const bandKey = findBandKeyForDistance(ctx.distance);
     if (bandKey) {
       const band = j.bands.find(b => b.key === bandKey);
-      if (band) distScore = jockeyRecordToScore(band);
+      if (band) distScore = rateToScore(band.winRate, band.showRate);
     }
   }
 
   // 総合 芝・ダート別
   let surfaceScore = null;
   if (ctx.surface && j.surfaceStats && j.surfaceStats[ctx.surface]) {
-    surfaceScore = jockeyRecordToScore(j.surfaceStats[ctx.surface]);
+    surfaceScore = rateToScore(j.surfaceStats[ctx.surface].winRate, j.surfaceStats[ctx.surface].showRate);
   }
 
   const overall = j.overall || 50;
@@ -2075,24 +2055,24 @@ function loadSample() {
   if (Object.keys(jockeyDB).length === 0) {
     const j1 = emptyJockey('ルメール');
     j1.affiliation = 'フリー'; j1.overall = 90;
-    j1.surfaceStats['芝'] = { rides: 600, wins: 130, second: 110, third: 90 };
-    j1.surfaceStats['ダ'] = { rides: 200, wins: 35, second: 30, third: 25 };
-    j1.courseStats['東京'] = { rides: 80, wins: 18, second: 16, third: 12 };
-    j1.courseStats['中山'] = { rides: 60, wins: 12, second: 11, third: 9 };
+    j1.surfaceStats['芝'] = { winRate: 21.5, showRate: 55.0 };
+    j1.surfaceStats['ダ'] = { winRate: 17.5, showRate: 45.0 };
+    j1.courseStats['東京'] = { winRate: 22.5, showRate: 57.5 };
+    j1.courseStats['中山'] = { winRate: 20.0, showRate: 53.0 };
     j1.bands.forEach(b => {
-      if (b.key === 'b1500_1600') { b.rides = 50; b.wins = 12; b.second = 10; b.third = 7; }
-      else if (b.key === 'b1900_2000') { b.rides = 40; b.wins = 9; b.second = 8; b.third = 6; }
+      if (b.key === 'b1500_1600') { b.winRate = 24.0; b.showRate = 58.0; }
+      else if (b.key === 'b1900_2000') { b.winRate = 22.5; b.showRate = 57.5; }
     });
     jockeyDB['ルメール'] = j1;
 
     const j2 = emptyJockey('川田将雅');
     j2.affiliation = '栗東'; j2.overall = 85;
-    j2.surfaceStats['芝'] = { rides: 500, wins: 100, second: 90, third: 70 };
-    j2.surfaceStats['ダ'] = { rides: 250, wins: 45, second: 38, third: 32 };
-    j2.courseStats['阪神'] = { rides: 70, wins: 14, second: 12, third: 10 };
+    j2.surfaceStats['芝'] = { winRate: 20.0, showRate: 52.0 };
+    j2.surfaceStats['ダ'] = { winRate: 18.0, showRate: 46.0 };
+    j2.courseStats['阪神'] = { winRate: 20.0, showRate: 51.5 };
     j2.bands.forEach(b => {
-      if (b.key === 'b1500_1600') { b.rides = 45; b.wins = 9; b.second = 8; b.third = 6; }
-      else if (b.key === 'b1900_2000') { b.rides = 35; b.wins = 7; b.second = 6; b.third = 5; }
+      if (b.key === 'b1500_1600') { b.winRate = 20.0; b.showRate = 51.0; }
+      else if (b.key === 'b1900_2000') { b.winRate = 20.0; b.showRate = 51.5; }
     });
     jockeyDB['川田将雅'] = j2;
     saveJockeyDB();
@@ -2218,21 +2198,17 @@ function openJockeyEdit(name, isNew = false) {
       <div class="form-section-title">🌱🏜 芝・ダート別 総合成績</div>
       <table class="record-table">
         <thead>
-          <tr><th class="left">馬場</th><th>騎乗</th><th>1着</th><th>2着</th><th>3着</th><th>勝率</th><th>SCORE</th></tr>
+          <tr><th class="left">馬場</th><th>勝率(%)</th><th>複勝率(%)</th><th>SCORE</th></tr>
         </thead>
         <tbody>
           ${SURFACES.map(surf => {
-            const r = j.surfaceStats[surf] || {rides:0,wins:0,second:0,third:0};
-            const winRate = r.rides > 0 ? (r.wins/r.rides*100) : 0;
-            const scr = jockeyRecordToScore(r);
-            return `<tr>
+            const r = j.surfaceStats[surf] || {winRate:0,showRate:0};
+            const scr = rateToScore(r.winRate, r.showRate);
+            return `<tr data-jrow="surf-${surf}">
               <td class="label">${surf === '芝' ? '🌱 芝' : '🏜 ダート'}</td>
-              <td><input type="number" class="record-input" min="0" data-jrec="surf" data-key="${surf}" data-field="rides" value="${r.rides||0}"></td>
-              <td><input type="number" class="record-input" min="0" data-jrec="surf" data-key="${surf}" data-field="wins" value="${r.wins||0}"></td>
-              <td><input type="number" class="record-input" min="0" data-jrec="surf" data-key="${surf}" data-field="second" value="${r.second||0}"></td>
-              <td><input type="number" class="record-input" min="0" data-jrec="surf" data-key="${surf}" data-field="third" value="${r.third||0}"></td>
-              <td class="record-summary">${winRate.toFixed(1)}%</td>
-              <td class="record-summary">${scr != null ? scr.toFixed(0) : '-'}</td>
+              <td><input type="number" class="record-input jrate-win" min="0" max="100" step="0.1" data-jrec="surf" data-key="${surf}" data-field="winRate" value="${r.winRate||0}"></td>
+              <td><input type="number" class="record-input jrate-show" min="0" max="100" step="0.1" data-jrec="surf" data-key="${surf}" data-field="showRate" value="${r.showRate||0}"></td>
+              <td class="record-summary jrate-score">${scr != null ? scr.toFixed(0) : '-'}</td>
             </tr>`;
           }).join('')}
         </tbody>
@@ -2243,21 +2219,17 @@ function openJockeyEdit(name, isNew = false) {
       <div class="form-section-title">🏟️ 競馬場別成績</div>
       <table class="record-table">
         <thead>
-          <tr><th class="left">競馬場</th><th>騎乗</th><th>1着</th><th>2着</th><th>3着</th><th>勝率</th><th>SCORE</th></tr>
+          <tr><th class="left">競馬場</th><th>勝率(%)</th><th>複勝率(%)</th><th>SCORE</th></tr>
         </thead>
         <tbody>
           ${COURSES.map(c => {
-            const r = j.courseStats[c] || {rides:0,wins:0,second:0,third:0};
-            const winRate = r.rides > 0 ? (r.wins/r.rides*100) : 0;
-            const scr = jockeyRecordToScore(r);
-            return `<tr>
+            const r = j.courseStats[c] || {winRate:0,showRate:0};
+            const scr = rateToScore(r.winRate, r.showRate);
+            return `<tr data-jrow="course-${c}">
               <td class="label">${c}</td>
-              <td><input type="number" class="record-input" min="0" data-jrec="course" data-key="${c}" data-field="rides" value="${r.rides||0}"></td>
-              <td><input type="number" class="record-input" min="0" data-jrec="course" data-key="${c}" data-field="wins" value="${r.wins||0}"></td>
-              <td><input type="number" class="record-input" min="0" data-jrec="course" data-key="${c}" data-field="second" value="${r.second||0}"></td>
-              <td><input type="number" class="record-input" min="0" data-jrec="course" data-key="${c}" data-field="third" value="${r.third||0}"></td>
-              <td class="record-summary">${winRate.toFixed(1)}%</td>
-              <td class="record-summary">${scr != null ? scr.toFixed(0) : '-'}</td>
+              <td><input type="number" class="record-input jrate-win" min="0" max="100" step="0.1" data-jrec="course" data-key="${c}" data-field="winRate" value="${r.winRate||0}"></td>
+              <td><input type="number" class="record-input jrate-show" min="0" max="100" step="0.1" data-jrec="course" data-key="${c}" data-field="showRate" value="${r.showRate||0}"></td>
+              <td class="record-summary jrate-score">${scr != null ? scr.toFixed(0) : '-'}</td>
             </tr>`;
           }).join('')}
         </tbody>
@@ -2267,13 +2239,10 @@ function openJockeyEdit(name, isNew = false) {
     <div class="form-section">
       <div class="form-section-title">📏 距離区分別成績</div>
       <div class="band-table">
-        <div class="band-row jockey-band-header">
+        <div class="band-row sire-band-header">
           <div>区分</div>
-          <div>騎乗</div>
-          <div>1着</div>
-          <div>2着</div>
-          <div>3着</div>
-          <div>勝率</div>
+          <div>勝率(%)</div>
+          <div>複勝率(%)</div>
           <div>SCORE</div>
         </div>
         <div id="jf-bands-list">
@@ -2286,19 +2255,16 @@ function openJockeyEdit(name, isNew = false) {
   document.getElementById('jockeyEditBody').innerHTML = html;
   document.getElementById('jockeyEditModal').classList.add('active');
   bindJockeyBandRows();
+  bindJockeyRateRows();
 }
 
 function renderJockeyBandRow(b, idx) {
-  const winRate = b.rides > 0 ? (b.wins/b.rides*100) : 0;
-  const scr = jockeyRecordToScore(b);
+  const scr = rateToScore(b.winRate, b.showRate);
   const altClass = idx % 2 === 1 ? 'alt' : '';
-  return `<div class="band-row jockey-band ${altClass}" data-idx="${idx}" data-key="${b.key}">
+  return `<div class="band-row sire-band ${altClass}" data-idx="${idx}" data-key="${b.key}">
     <div class="band-label">${escapeHtml(b.label)}</div>
-    <input type="number" class="band-input jb-rides" min="0" value="${b.rides||0}">
-    <input type="number" class="band-input jb-wins" min="0" value="${b.wins||0}">
-    <input type="number" class="band-input jb-second" min="0" value="${b.second||0}">
-    <input type="number" class="band-input jb-third" min="0" value="${b.third||0}">
-    <div class="band-summary jb-winrate">${winRate.toFixed(1)}%</div>
+    <input type="number" class="band-input jb-winrate" min="0" max="100" step="0.1" value="${b.winRate||0}">
+    <input type="number" class="band-input jb-showrate" min="0" max="100" step="0.1" value="${b.showRate||0}">
     <div class="band-summary jb-score">${scr != null ? scr.toFixed(0) : '-'}</div>
   </div>`;
 }
@@ -2307,16 +2273,24 @@ function bindJockeyBandRows() {
   document.querySelectorAll('#jf-bands-list .band-row').forEach(row => {
     row.querySelectorAll('input').forEach(inp => {
       inp.addEventListener('input', () => {
-        const rec = {
-          rides: parseInt(row.querySelector('.jb-rides').value) || 0,
-          wins: parseInt(row.querySelector('.jb-wins').value) || 0,
-          second: parseInt(row.querySelector('.jb-second').value) || 0,
-          third: parseInt(row.querySelector('.jb-third').value) || 0,
-        };
-        const winRate = rec.rides > 0 ? (rec.wins/rec.rides*100) : 0;
-        const scr = jockeyRecordToScore(rec);
-        row.querySelector('.jb-winrate').textContent = winRate.toFixed(1) + '%';
+        const wr = parseFloat(row.querySelector('.jb-winrate').value) || 0;
+        const sr = parseFloat(row.querySelector('.jb-showrate').value) || 0;
+        const scr = rateToScore(wr, sr);
         row.querySelector('.jb-score').textContent = scr != null ? scr.toFixed(0) : '-';
+      });
+    });
+  });
+}
+
+function bindJockeyRateRows() {
+  // 芝・ダ + 競馬場 行のSCORE自動更新
+  document.querySelectorAll('#jockeyEditBody [data-jrow]').forEach(row => {
+    row.querySelectorAll('input').forEach(inp => {
+      inp.addEventListener('input', () => {
+        const wr = parseFloat(row.querySelector('.jrate-win').value) || 0;
+        const sr = parseFloat(row.querySelector('.jrate-show').value) || 0;
+        const scr = rateToScore(wr, sr);
+        row.querySelector('.jrate-score').textContent = scr != null ? scr.toFixed(0) : '-';
       });
     });
   });
@@ -2351,16 +2325,16 @@ function saveJockeyEdit() {
   document.querySelectorAll('#jockeyEditBody [data-jrec="surf"]').forEach(inp => {
     const key = inp.dataset.key;
     const field = inp.dataset.field;
-    if (!j.surfaceStats[key]) j.surfaceStats[key] = { rides:0, wins:0, second:0, third:0 };
-    j.surfaceStats[key][field] = parseInt(inp.value) || 0;
+    if (!j.surfaceStats[key]) j.surfaceStats[key] = { winRate: 0, showRate: 0 };
+    j.surfaceStats[key][field] = parseFloat(inp.value) || 0;
   });
 
   // 競馬場別
   document.querySelectorAll('#jockeyEditBody [data-jrec="course"]').forEach(inp => {
     const key = inp.dataset.key;
     const field = inp.dataset.field;
-    if (!j.courseStats[key]) j.courseStats[key] = { rides:0, wins:0, second:0, third:0 };
-    j.courseStats[key][field] = parseInt(inp.value) || 0;
+    if (!j.courseStats[key]) j.courseStats[key] = { winRate: 0, showRate: 0 };
+    j.courseStats[key][field] = parseFloat(inp.value) || 0;
   });
 
   // 距離区分別(配列)
@@ -2374,10 +2348,8 @@ function saveJockeyEdit() {
       key, label,
       min: def ? def.min : 0,
       max: def ? def.max : 0,
-      rides: parseInt(row.querySelector('.jb-rides').value) || 0,
-      wins: parseInt(row.querySelector('.jb-wins').value) || 0,
-      second: parseInt(row.querySelector('.jb-second').value) || 0,
-      third: parseInt(row.querySelector('.jb-third').value) || 0,
+      winRate: parseFloat(row.querySelector('.jb-winrate').value) || 0,
+      showRate: parseFloat(row.querySelector('.jb-showrate').value) || 0,
     });
   });
   j.bands = newBands;
@@ -2820,19 +2792,17 @@ function renderJockeyDbList(query = '') {
   }
 
   list.innerHTML = entries.map(([name, d]) => {
-    let totalRides = 0, totalWins = 0;
+    let filledCourses = 0;
     COURSES.forEach(c => {
-      const r = d.courseStats[c] || {};
-      totalRides += r.rides || 0;
-      totalWins += r.wins || 0;
+      const r = d.courseStats[c];
+      if (r && ((r.winRate||0) > 0 || (r.showRate||0) > 0)) filledCourses++;
     });
-    const winRate = totalRides > 0 ? (totalWins/totalRides*100).toFixed(1) : '-';
     let filledBands = 0;
     if (Array.isArray(d.bands)) {
-      filledBands = d.bands.filter(b => (b.rides||0) > 0).length;
+      filledBands = d.bands.filter(b => (b.winRate||0) > 0 || (b.showRate||0) > 0).length;
     }
-    const turfRides = d.surfaceStats?.['芝']?.rides || 0;
-    const dirtRides = d.surfaceStats?.['ダ']?.rides || 0;
+    const turfFilled = (d.surfaceStats?.['芝']?.winRate || d.surfaceStats?.['芝']?.showRate) ? '✓' : '-';
+    const dirtFilled = (d.surfaceStats?.['ダ']?.winRate || d.surfaceStats?.['ダ']?.showRate) ? '✓' : '-';
     return `
       <div class="db-card">
         <div class="db-card-header">
@@ -2847,11 +2817,10 @@ function renderJockeyDbList(query = '') {
         </div>
         <div class="db-card-stats">
           <span>総合: <strong>${d.overall || 50}</strong></span>
-          <span>競馬場騎乗: <strong>${totalRides}</strong></span>
-          <span>勝率: <strong>${winRate}%</strong></span>
+          <span>競馬場: <strong>${filledCourses}/10</strong></span>
           <span>距離区分: <strong>${filledBands}/9</strong></span>
-          <span>🌱芝: <strong>${turfRides}</strong></span>
-          <span>🏜ダ: <strong>${dirtRides}</strong></span>
+          <span>🌱芝: <strong>${turfFilled}</strong></span>
+          <span>🏜ダ: <strong>${dirtFilled}</strong></span>
         </div>
       </div>
     `;
